@@ -1,57 +1,137 @@
 "use client";
-import { useState } from "react";
-import { SENSOR_TYPES, FIELD_DEFINITIONS, mockPredict, PredictionResult } from "@/lib/data";
+import { useState, useEffect, useCallback } from "react";
+import { api, GroupListItem, FieldSchema, PredictResponse } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ResultPanel } from "@/components/ResultPanel";
-import { ChevronDown, ChevronUp, RotateCcw, Cpu, Info } from "lucide-react";
-
-const KEY_FIELDS = FIELD_DEFINITIONS.filter(f => f.group === "key");
-const ADV_FIELDS = FIELD_DEFINITIONS.filter(f => f.group === "advanced");
+import { ChevronDown, ChevronUp, RotateCcw, Cpu, Info, Loader2 } from "lucide-react";
 
 export default function SinglePage() {
-  const [sensorType, setSensorType] = useState("");
+  // Groups
+  const [groups, setGroups] = useState<GroupListItem[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsError, setGroupsError] = useState("");
+
+  // Selected group + dynamic schema
+  const [groupId, setGroupId] = useState("");
+  const [fields, setFields] = useState<FieldSchema[]>([]);
+  const [schemaLoading, setSchemaLoading] = useState(false);
+
+  // Form values
   const [values, setValues] = useState<Record<string, string>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  // Prediction
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<PredictionResult | null>(null);
+  const [result, setResult] = useState<PredictResponse | null>(null);
   const [error, setError] = useState("");
 
+  // Fetch groups on mount
+  useEffect(() => {
+    api.groups()
+      .then(setGroups)
+      .catch(e => setGroupsError(e.message))
+      .finally(() => setGroupsLoading(false));
+  }, []);
+
+  // Fetch schema when group changes
+  useEffect(() => {
+    if (!groupId) { setFields([]); return; }
+    setSchemaLoading(true);
+    setFields([]);
+    setValues({});
+    setResult(null);
+    api.schema(groupId)
+      .then(s => {
+        setFields(s.fields);
+        // pre-fill defaults
+        const defaults: Record<string, string> = {};
+        s.fields.forEach(f => {
+          if (f.default_value != null) defaults[f.name] = String(f.default_value);
+        });
+        setValues(defaults);
+      })
+      .catch(e => setError(e.message))
+      .finally(() => setSchemaLoading(false));
+  }, [groupId]);
+
   async function handlePredict() {
-    if (!sensorType) { setError("Please select a sensor type."); return; }
+    if (!groupId) { setError("Please select a sensor group."); return; }
+
+    // Check required fields
+    const missing = fields.filter(f => f.is_required && !values[f.name]?.trim());
+    if (missing.length) {
+      setError(`Required fields missing: ${missing.map(f => f.label).join(", ")}`);
+      return;
+    }
+
     setError(""); setLoading(true); setResult(null);
-    await new Promise(r => setTimeout(r, 900));
-    setResult(mockPredict(sensorType));
-    setLoading(false);
+
+    // Build features object — cast numbers
+    const features: Record<string, unknown> = {};
+    fields.forEach(f => {
+      const raw = values[f.name];
+      if (raw == null || raw === "") return;
+      if (f.data_type === "number") features[f.name] = parseFloat(raw);
+      else if (f.data_type === "boolean") features[f.name] = raw === "true";
+      else features[f.name] = raw;
+    });
+
+    try {
+      const res = await api.predictSingle(groupId, features);
+      setResult(res);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Prediction failed");
+    } finally {
+      setLoading(false);
+    }
   }
 
   function handleReset() {
-    setSensorType(""); setValues({}); setResult(null); setError(""); setShowAdvanced(false);
+    setGroupId(""); setValues({}); setFields([]);
+    setResult(null); setError(""); setShowAdvanced(false);
   }
 
-  function renderField(field: typeof FIELD_DEFINITIONS[0]) {
+  const basicFields = fields.filter(f => f.section === "basic");
+  const advFields   = fields.filter(f => f.section === "advanced");
+
+  function renderField(f: FieldSchema) {
     return (
-      <div key={field.key}>
-        <Label htmlFor={field.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {field.label}
-          {field.unit && <span style={{ color: "#b0bec5", fontWeight: 400 }}>({field.unit})</span>}
-          {field.description && (
-            <span title={field.description} style={{ color: "#b0bec5", cursor: "help", display: "inline-flex" }}>
-              <Info style={{ width: 11, height: 11 }} />
+      <div key={f.name}>
+        <Label htmlFor={f.name} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {f.label}
+          {f.unit && <span style={{ color: "#b0bec5", fontWeight: 400 }}>({f.unit})</span>}
+          {f.is_required && <span style={{ color: "#dc2626" }}>*</span>}
+          {f.is_key_field && (
+            <span title="Key field — strongly influences prediction" style={{ color: "#2563eb", cursor: "help" }}>
+              <Info style={{ width: 11, height: 11, display: "inline" }} />
             </span>
           )}
         </Label>
-        <Input
-          id={field.key}
-          type={field.type === "date" ? "date" : field.type === "number" ? "number" : "text"}
-          placeholder={field.type === "date" ? undefined : "optional"}
-          value={values[field.key] || ""}
-          onChange={e => setValues(v => ({ ...v, [field.key]: e.target.value }))}
-          step={field.type === "number" ? "any" : undefined}
-        />
+
+        {f.data_type === "boolean" ? (
+          <Select
+            id={f.name}
+            value={values[f.name] ?? ""}
+            onChange={e => setValues(v => ({ ...v, [f.name]: e.target.value }))}
+          >
+            <option value="">— select —</option>
+            <option value="true">Yes</option>
+            <option value="false">No</option>
+          </Select>
+        ) : (
+          <Input
+            id={f.name}
+            type={f.data_type === "number" ? "number" : "text"}
+            placeholder={f.is_required ? "required" : "optional"}
+            value={values[f.name] ?? ""}
+            onChange={e => setValues(v => ({ ...v, [f.name]: e.target.value }))}
+            step={f.data_type === "number" ? "any" : undefined}
+          />
+        )}
       </div>
     );
   }
@@ -59,7 +139,7 @@ export default function SinglePage() {
   return (
     <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 32 }}>
 
-      {/* Page header */}
+      {/* Header */}
       <div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
           <div style={{ width: 36, height: 36, borderRadius: 10, background: "rgba(26,53,96,0.08)", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -68,7 +148,7 @@ export default function SinglePage() {
           <h1 style={{ fontSize: 24, fontWeight: 800, color: "#0d1b2e", letterSpacing: "-0.5px" }}>Single Prediction</h1>
         </div>
         <p style={{ fontSize: 14, color: "#64748b", lineHeight: 1.6, marginLeft: 46 }}>
-          Enter sensor parameters and get resistance, NC, and confidence predictions instantly.
+          Select a sensor group, fill in parameters, and get resistance, NC, and confidence predictions.
         </p>
       </div>
 
@@ -76,60 +156,86 @@ export default function SinglePage() {
         <CardHeader>
           <CardTitle style={{ fontSize: 15 }}>Sensor Configuration</CardTitle>
         </CardHeader>
-        <CardContent style={{ display: "flex", flexDirection: "column", gap: 32 }}>
+        <CardContent style={{ display: "flex", flexDirection: "column", gap: 28 }}>
 
-          {/* Sensor type */}
+          {/* Group selector */}
           <div>
-            <Label htmlFor="sensor-type" style={{ fontSize: 13 }}>
-              Sensor Type <span style={{ color: "#dc2626" }}>*</span>
+            <Label htmlFor="group-select" style={{ fontSize: 13 }}>
+              Sensor Group <span style={{ color: "#dc2626" }}>*</span>
             </Label>
-            <Select id="sensor-type" value={sensorType} onChange={e => setSensorType(e.target.value)}>
-              <option value="">— Select sensor type —</option>
-              {SENSOR_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
-            </Select>
-          </div>
-
-          {/* Key fields */}
-          <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
-              <div style={{ width: 3, height: 16, background: "#1a3560", borderRadius: 99 }} />
-              <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.07em", textTransform: "uppercase", color: "#8898aa" }}>
-                Key Parameters
-              </span>
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 16 }}>
-              {KEY_FIELDS.map(renderField)}
-            </div>
-          </div>
-
-          {/* Advanced collapsible */}
-          <div style={{ borderTop: "1px solid #eef1f6", paddingTop: 20 }}>
-            <button
-              type="button"
-              onClick={() => setShowAdvanced(v => !v)}
-              style={{
-                display: "flex", alignItems: "center", gap: 10, width: "100%",
-                background: "none", border: "none", cursor: "pointer", padding: 0,
-                fontSize: 11, fontWeight: 700, letterSpacing: "0.07em", textTransform: "uppercase",
-                color: "#8898aa",
-              }}
-            >
-              <div style={{ width: 3, height: 16, background: "#b0bec5", borderRadius: 99 }} />
-              Advanced Fields
-              <span style={{ fontWeight: 400, textTransform: "none", letterSpacing: 0, fontSize: 12, color: "#b0bec5" }}>
-                ({ADV_FIELDS.length} fields — all optional)
-              </span>
-              <span style={{ marginLeft: "auto", color: "#b0bec5" }}>
-                {showAdvanced ? <ChevronUp style={{ width: 16, height: 16 }} /> : <ChevronDown style={{ width: 16, height: 16 }} />}
-              </span>
-            </button>
-
-            {showAdvanced && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 14, marginTop: 20 }}>
-                {ADV_FIELDS.map(renderField)}
+            {groupsLoading ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 0", color: "#8898aa", fontSize: 14 }}>
+                <Loader2 style={{ width: 15, height: 15, animation: "spin 1s linear infinite" }} />
+                Loading groups…
               </div>
+            ) : groupsError ? (
+              <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 10, padding: "10px 14px", fontSize: 13, color: "#991b1b" }}>
+                Could not load groups: {groupsError}
+              </div>
+            ) : (
+              <Select id="group-select" value={groupId} onChange={e => setGroupId(e.target.value)}>
+                <option value="">— Select sensor group —</option>
+                {groups.map(g => (
+                  <option key={g.group_id} value={g.group_id}>
+                    {g.group_id} ({g.decision})
+                  </option>
+                ))}
+              </Select>
             )}
           </div>
+
+          {/* Schema loading spinner */}
+          {schemaLoading && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#8898aa", fontSize: 14 }}>
+              <Loader2 style={{ width: 15, height: 15, animation: "spin 1s linear infinite" }} />
+              Loading form fields…
+            </div>
+          )}
+
+          {/* Basic fields */}
+          {basicFields.length > 0 && (
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
+                <div style={{ width: 3, height: 16, background: "#1a3560", borderRadius: 99 }} />
+                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.07em", textTransform: "uppercase", color: "#8898aa" }}>
+                  Key Parameters
+                </span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 16 }}>
+                {basicFields.map(renderField)}
+              </div>
+            </div>
+          )}
+
+          {/* Advanced collapsible */}
+          {advFields.length > 0 && (
+            <div style={{ borderTop: "1px solid #eef1f6", paddingTop: 20 }}>
+              <button
+                type="button"
+                onClick={() => setShowAdvanced(v => !v)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 10, width: "100%",
+                  background: "none", border: "none", cursor: "pointer", padding: 0,
+                  fontSize: 11, fontWeight: 700, letterSpacing: "0.07em", textTransform: "uppercase",
+                  color: "#8898aa",
+                }}
+              >
+                <div style={{ width: 3, height: 16, background: "#b0bec5", borderRadius: 99 }} />
+                Advanced Fields
+                <span style={{ fontWeight: 400, textTransform: "none", letterSpacing: 0, fontSize: 12, color: "#b0bec5" }}>
+                  ({advFields.length} fields — all optional)
+                </span>
+                <span style={{ marginLeft: "auto", color: "#b0bec5" }}>
+                  {showAdvanced ? <ChevronUp style={{ width: 16, height: 16 }} /> : <ChevronDown style={{ width: 16, height: 16 }} />}
+                </span>
+              </button>
+              {showAdvanced && (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 14, marginTop: 20 }}>
+                  {advFields.map(renderField)}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Error */}
           {error && (
@@ -140,7 +246,7 @@ export default function SinglePage() {
 
           {/* Actions */}
           <div style={{ display: "flex", alignItems: "center", gap: 12, paddingTop: 8, borderTop: "1px solid #eef1f6" }}>
-            <Button onClick={handlePredict} loading={loading} size="lg">
+            <Button onClick={handlePredict} loading={loading} size="lg" disabled={!groupId || schemaLoading}>
               {!loading && <Cpu style={{ width: 16, height: 16 }} />}
               {loading ? "Predicting…" : "Run Prediction"}
             </Button>
@@ -155,7 +261,7 @@ export default function SinglePage() {
       {/* Results */}
       {result && (
         <div className="animate-fadeinup">
-          <ResultPanel result={result} sensorType={sensorType} />
+          <ResultPanel result={result} />
         </div>
       )}
     </div>

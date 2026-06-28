@@ -1,63 +1,53 @@
 "use client";
 import { useState, useRef, useCallback } from "react";
-import { SENSOR_TYPES, mockPredict, BatchRow } from "@/lib/data";
+import { api, BatchResultItem } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { FileUp, Download, X, AlertCircle, CheckCircle2 } from "lucide-react";
+import { FileUp, Download, X, AlertCircle, CheckCircle2, AlertTriangle } from "lucide-react";
 
-interface ParsedRow {
-  id: number; sensor_type: string; raw: Record<string, string>; error?: string;
-}
-
-function parseCSV(text: string) {
+// Preview the CSV without running it through the backend
+function previewCSV(text: string) {
   const lines = text.trim().split("\n").filter(Boolean);
-  if (lines.length < 2) return { rows: [] as ParsedRow[], headers: [] as string[], skipped: 0 };
-  const headers = lines[0].split(",").map(h => h.trim().toLowerCase().replace(/['"]/g, ""));
-  const stIdx = headers.findIndex(h => h.includes("sensor") || h.includes("type") || h === "sensor_type");
-  const rows: ParsedRow[] = [];
-  let skipped = 0;
-  for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(",").map(c => c.trim().replace(/['"]/g, ""));
-    const raw: Record<string, string> = {};
-    headers.forEach((h, j) => { raw[h] = cols[j] || ""; });
-    const sensorType = stIdx >= 0 ? cols[stIdx] : "";
-    if (!sensorType || !SENSOR_TYPES.includes(sensorType)) {
-      skipped++;
-      rows.push({ id: i, sensor_type: sensorType || "—", raw, error: "Unknown or missing sensor type" });
-    } else {
-      rows.push({ id: i, sensor_type: sensorType, raw });
-    }
-  }
-  return { rows, headers, skipped };
+  if (lines.length < 2) return { headers: [] as string[], rows: [] as string[][], total: 0, hasGroupId: false };
+  const headers = lines[0].split(",").map(h => h.trim().replace(/['"]/g, ""));
+  const hasGroupId = headers.some(h => h.toLowerCase() === "group_id");
+  const rows = lines.slice(1, 6).map(l => l.split(",").map(c => c.trim().replace(/['"]/g, "")));
+  return { headers, rows, total: lines.length - 1, hasGroupId };
 }
 
-function rowsToCSV(results: BatchRow[]) {
-  const header = "row_id,sensor_type,resistance_ohm,nc_correction,confidence_pct,conf_low,conf_high";
-  return [header, ...results.map(r =>
-    `${r.id},${r.sensor_type},${r.resistance},${r.nc},${(r.confidence.score * 100).toFixed(1)},${r.confidence.low},${r.confidence.high}`
-  )].join("\n");
+function resultsToCsv(results: BatchResultItem[]): string {
+  const header = "row_index,group_id,resistance_ohm,nc_correction,confidence_pct,conf_low,conf_high,drift_pct,warnings,error";
+  const lines = results.map(r => [
+    r.row_index,
+    r.group_id ?? "",
+    r.resistance ?? "",
+    r.nc ?? "",
+    r.confidence ? (r.confidence.score * 100).toFixed(1) : "",
+    r.confidence?.low ?? "",
+    r.confidence?.high ?? "",
+    r.predicted_drift_pct ?? "",
+    (r.warnings ?? []).join("; "),
+    r.error ?? "",
+  ].join(","));
+  return [header, ...lines].join("\n");
 }
 
 export default function BatchPage() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<ParsedRow[]>([]);
-  const [headers, setHeaders] = useState<string[]>([]);
-  const [skipped, setSkipped] = useState(0);
-  const [results, setResults] = useState<BatchRow[]>([]);
+  const [preview, setPreview] = useState<{ headers: string[]; rows: string[][]; total: number; hasGroupId: boolean } | null>(null);
+
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [done, setDone] = useState(false);
+  const [results, setResults] = useState<BatchResultItem[]>([]);
+  const [jobMeta, setJobMeta] = useState<{ jobId: string; success: number; failed: number } | null>(null);
+  const [apiError, setApiError] = useState("");
 
   function processFile(f: File) {
-    setFile(f); setResults([]); setDone(false);
+    setFile(f); setResults([]); setJobMeta(null); setApiError("");
     const reader = new FileReader();
-    reader.onload = e => {
-      const { rows, headers: h, skipped: s } = parseCSV(e.target?.result as string);
-      setHeaders(h); setPreview(rows.slice(0, 5)); setSkipped(s);
-    };
+    reader.onload = e => setPreview(previewCSV(e.target?.result as string));
     reader.readAsText(f);
   }
 
@@ -69,38 +59,34 @@ export default function BatchPage() {
 
   async function handleRun() {
     if (!file) return;
-    setLoading(true); setProgress(0); setDone(false);
-    const reader = new FileReader();
-    reader.onload = async e => {
-      const { rows } = parseCSV(e.target?.result as string);
-      const valid = rows.filter(r => !r.error);
-      const out: BatchRow[] = [];
-      for (let i = 0; i < valid.length; i++) {
-        await new Promise(res => setTimeout(res, 15));
-        const pred = mockPredict(valid[i].sensor_type);
-        out.push({ id: valid[i].id, sensor_type: valid[i].sensor_type, ...pred, status: "ok" });
-        setProgress(Math.round(((i + 1) / valid.length) * 100));
-      }
-      setResults(out); setLoading(false); setDone(true);
-    };
-    reader.readAsText(file);
+    setLoading(true); setApiError(""); setResults([]); setJobMeta(null);
+    try {
+      const resp = await api.predictBatch(file);
+      setResults(resp.results);
+      setJobMeta({ jobId: resp.job_id, success: resp.success_rows, failed: resp.failed_rows });
+    } catch (e: unknown) {
+      setApiError(e instanceof Error ? e.message : "Batch prediction failed");
+    } finally {
+      setLoading(false);
+    }
   }
 
   function handleDownload() {
-    const blob = new Blob([rowsToCSV(results)], { type: "text/csv" });
+    const blob = new Blob([resultsToCsv(results)], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = "laser_trim_predictions.csv"; a.click();
     URL.revokeObjectURL(url);
   }
 
   function handleClear() {
-    setFile(null); setPreview([]); setHeaders([]); setResults([]);
-    setSkipped(0); setDone(false); setProgress(0);
+    setFile(null); setPreview(null); setResults([]); setJobMeta(null); setApiError("");
     if (fileRef.current) fileRef.current.value = "";
   }
 
+  const done = jobMeta != null;
+
   return (
-    <div style={{ maxWidth: 1000, margin: "0 auto", display: "flex", flexDirection: "column", gap: 32 }}>
+    <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 32 }}>
 
       {/* Header */}
       <div>
@@ -111,7 +97,7 @@ export default function BatchPage() {
           <h1 style={{ fontSize: 24, fontWeight: 800, color: "#0d1b2e", letterSpacing: "-0.5px" }}>Batch Prediction</h1>
         </div>
         <p style={{ fontSize: 14, color: "#64748b", lineHeight: 1.6, marginLeft: 46 }}>
-          Upload a CSV with a <code style={{ background: "#f0f4f8", padding: "1px 6px", borderRadius: 5, fontSize: 13 }}>sensor_type</code> column. Predictions run for every valid row.
+          Upload a CSV with a <code style={{ background: "#f0f4f8", padding: "1px 6px", borderRadius: 5, fontSize: 13 }}>group_id</code> column plus any feature columns. All rows are predicted server-side.
         </p>
       </div>
 
@@ -125,8 +111,7 @@ export default function BatchPage() {
           style={{
             border: `2px dashed ${dragging ? "#0ea5e9" : "#c9d4e0"}`,
             borderRadius: 16, padding: "64px 40px", textAlign: "center", cursor: "pointer",
-            background: dragging ? "#f0f9ff" : "#f8fafc",
-            transition: "all 0.2s",
+            background: dragging ? "#f0f9ff" : "#f8fafc", transition: "all 0.2s",
           }}
         >
           <div style={{ width: 56, height: 56, borderRadius: 16, background: dragging ? "#e0f2fe" : "#f0f4f8", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 20px" }}>
@@ -135,32 +120,43 @@ export default function BatchPage() {
           <p style={{ fontWeight: 700, fontSize: 16, color: "#0d1b2e", marginBottom: 8 }}>
             Drop your CSV here or <span style={{ color: "#1a3560", textDecoration: "underline" }}>browse</span>
           </p>
-          <p style={{ fontSize: 13, color: "#94a3b8" }}>Must include a <code>sensor_type</code> column · .csv files only</p>
+          <p style={{ fontSize: 13, color: "#94a3b8" }}>
+            Must include a <code>group_id</code> column · .csv files only
+          </p>
           <input ref={fileRef} type="file" accept=".csv" style={{ display: "none" }}
             onChange={e => e.target.files?.[0] && processFile(e.target.files[0])} />
         </div>
       )}
 
-      {/* File loaded */}
-      {file && (
+      {/* File loaded — preview + actions */}
+      {file && preview && (
         <Card>
           <CardHeader>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <CheckCircle2 style={{ width: 18, height: 18, color: "#059669" }} />
                 <CardTitle style={{ fontSize: 14 }}>{file.name}</CardTitle>
+                <span style={{ fontSize: 13, color: "#8898aa" }}>· {preview.total} rows</span>
               </div>
               <button onClick={handleClear} style={{ background: "none", border: "none", cursor: "pointer", color: "#94a3b8", padding: 4, borderRadius: 6 }}>
                 <X style={{ width: 16, height: 16 }} />
               </button>
             </div>
           </CardHeader>
-          <CardContent style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+          <CardContent style={{ display: "flex", flexDirection: "column", gap: 20 }}>
 
-            {skipped > 0 && (
-              <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, padding: "12px 16px", fontSize: 13.5, color: "#92400e" }}>
+            {/* Missing group_id warning */}
+            {!preview.hasGroupId && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 10, padding: "12px 16px", fontSize: 13.5, color: "#991b1b" }}>
                 <AlertCircle style={{ width: 16, height: 16, flexShrink: 0 }} />
-                {skipped} row{skipped > 1 ? "s" : ""} will be skipped — missing or unknown sensor type
+                CSV is missing a <code>group_id</code> column — the backend will reject it.
+              </div>
+            )}
+
+            {/* API error */}
+            {apiError && (
+              <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 10, padding: "12px 16px", fontSize: 13.5, color: "#991b1b" }}>
+                {apiError}
               </div>
             )}
 
@@ -173,21 +169,19 @@ export default function BatchPage() {
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
                   <thead>
                     <tr style={{ background: "#f8fafc" }}>
-                      <th style={{ padding: "10px 14px", textAlign: "left", fontWeight: 600, color: "#64748b", whiteSpace: "nowrap" }}>#</th>
-                      {headers.slice(0, 6).map(h => (
-                        <th key={h} style={{ padding: "10px 14px", textAlign: "left", fontWeight: 600, color: "#64748b", whiteSpace: "nowrap" }}>{h}</th>
+                      {preview.headers.slice(0, 7).map(h => (
+                        <th key={h} style={{ padding: "10px 14px", textAlign: "left", fontWeight: 600, color: h.toLowerCase() === "group_id" ? "#1a3560" : "#64748b", whiteSpace: "nowrap" }}>{h}</th>
                       ))}
-                      {headers.length > 6 && <th style={{ padding: "10px 14px", color: "#94a3b8" }}>+{headers.length - 6} more</th>}
+                      {preview.headers.length > 7 && <th style={{ padding: "10px 14px", color: "#94a3b8" }}>+{preview.headers.length - 7} more</th>}
                     </tr>
                   </thead>
                   <tbody>
-                    {preview.map(row => (
-                      <tr key={row.id} style={{ borderTop: "1px solid #f0f4f8", background: row.error ? "#fef9f9" : "transparent" }}>
-                        <td style={{ padding: "9px 14px", color: "#94a3b8", fontFamily: "ui-monospace, monospace" }}>{row.id}</td>
-                        {headers.slice(0, 6).map(h => (
-                          <td key={h} style={{ padding: "9px 14px", color: "#374151", fontFamily: "ui-monospace, monospace" }}>{row.raw[h] || "—"}</td>
+                    {preview.rows.map((row, i) => (
+                      <tr key={i} style={{ borderTop: "1px solid #f0f4f8" }}>
+                        {row.slice(0, 7).map((cell, j) => (
+                          <td key={j} style={{ padding: "9px 14px", color: "#374151", fontFamily: "ui-monospace, monospace", fontSize: 12 }}>{cell || "—"}</td>
                         ))}
-                        {headers.length > 6 && <td style={{ padding: "9px 14px", color: "#b0bec5" }}>…</td>}
+                        {row.length > 7 && <td style={{ padding: "9px 14px", color: "#b0bec5" }}>…</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -195,37 +189,43 @@ export default function BatchPage() {
               </div>
             </div>
 
-            {/* Progress */}
+            {/* Loading state */}
             {loading && (
-              <div>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#64748b", marginBottom: 8 }}>
-                  <span>Running predictions…</span>
-                  <span style={{ fontWeight: 600, fontFamily: "ui-monospace, monospace" }}>{progress}%</span>
-                </div>
-                <div style={{ height: 8, background: "#f0f4f8", borderRadius: 99, overflow: "hidden" }}>
-                  <div style={{ height: "100%", width: `${progress}%`, background: "linear-gradient(90deg, #1a3560, #2563eb)", borderRadius: 99, transition: "width 0.2s" }} />
-                </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, color: "#64748b", fontSize: 14 }}>
+                <div style={{ width: 18, height: 18, border: "2px solid #e2e8f0", borderTopColor: "#1a3560", borderRadius: "50%", animation: "spin 0.9s linear infinite" }} />
+                Sending to backend — predicting all {preview.total} rows…
+              </div>
+            )}
+
+            {/* Success summary */}
+            {done && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, padding: "14px 16px", background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 10 }}>
+                <span style={{ fontSize: 13.5, color: "#15803d", fontWeight: 600 }}>
+                  ✓ Job complete
+                </span>
+                <span style={{ fontSize: 13, color: "#166534" }}>
+                  {jobMeta!.success} succeeded · {jobMeta!.failed} failed
+                </span>
+                <span style={{ fontSize: 12, color: "#86efac", marginLeft: "auto", fontFamily: "ui-monospace, monospace" }}>
+                  job_id: {jobMeta!.jobId.slice(0, 8)}…
+                </span>
               </div>
             )}
 
             {/* Actions */}
-            <div style={{ display: "flex", alignItems: "center", gap: 12, paddingTop: 8, borderTop: "1px solid #eef1f6" }}>
-              {!done && <Button onClick={handleRun} loading={loading}>Run Predictions</Button>}
+            <div style={{ display: "flex", alignItems: "center", gap: 12, paddingTop: 4, borderTop: "1px solid #eef1f6" }}>
+              {!done && (
+                <Button onClick={handleRun} loading={loading} disabled={!preview.hasGroupId}>
+                  Run Predictions
+                </Button>
+              )}
               {done && (
                 <Button onClick={handleDownload} variant="secondary">
                   <Download style={{ width: 15, height: 15 }} />
-                  Download CSV
+                  Download Results CSV
                 </Button>
               )}
               <Button variant="ghost" onClick={handleClear}>Clear</Button>
-              {done && (
-                <div style={{ marginLeft: "auto" }}>
-                  <Badge variant="success">
-                    <CheckCircle2 style={{ width: 11, height: 11 }} />
-                    {results.length} rows predicted
-                  </Badge>
-                </div>
-              )}
             </div>
           </CardContent>
         </Card>
@@ -235,48 +235,77 @@ export default function BatchPage() {
       {results.length > 0 && (
         <Card>
           <CardHeader>
-            <CardTitle>Results — {results.length} predictions</CardTitle>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <CardTitle>{results.length} Results</CardTitle>
+              {jobMeta && jobMeta.failed > 0 && (
+                <Badge variant="error">{jobMeta.failed} failed rows</Badge>
+              )}
+            </div>
           </CardHeader>
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
               <thead>
                 <tr style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0" }}>
-                  {["Row", "Sensor Type", "Resistance (Ω)", "NC Correction", "Confidence", "Interval (Ω)"].map(h => (
+                  {["Row", "Group ID", "Resistance (Ω)", "NC", "Confidence", "Interval", "Drift %", "Status"].map(h => (
                     <th key={h} style={{ padding: "12px 16px", textAlign: "left", fontWeight: 600, color: "#64748b", whiteSpace: "nowrap" }}>{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {results.slice(0, 100).map((r, i) => {
-                  const pct = Math.round(r.confidence.score * 100);
-                  const barColor = pct >= 90 ? "#059669" : pct >= 75 ? "#d97706" : "#dc2626";
+                {results.slice(0, 200).map((r, i) => {
+                  const pct = r.confidence ? Math.round(r.confidence.score * 100) : null;
+                  const barColor = pct == null ? "#e2e8f0" : pct >= 85 ? "#059669" : pct >= 70 ? "#d97706" : "#dc2626";
                   return (
-                    <tr key={r.id} style={{ borderTop: "1px solid #f0f4f8", background: i % 2 ? "#fafbfc" : "white" }}>
-                      <td style={{ padding: "10px 16px", color: "#94a3b8", fontFamily: "ui-monospace, monospace" }}>{r.id}</td>
-                      <td style={{ padding: "10px 16px", color: "#374151", fontFamily: "ui-monospace, monospace", fontSize: 12 }}>{r.sensor_type}</td>
-                      <td style={{ padding: "10px 16px", color: "#1a3560", fontFamily: "ui-monospace, monospace", fontWeight: 600 }}>{r.resistance.toFixed(2)}</td>
-                      <td style={{ padding: "10px 16px", fontFamily: "ui-monospace, monospace", fontWeight: 600, color: r.nc >= 0 ? "#059669" : "#dc2626" }}>
-                        {r.nc >= 0 ? "+" : ""}{r.nc.toFixed(2)}
+                    <tr key={r.row_index} style={{ borderTop: "1px solid #f0f4f8", background: r.error ? "#fef9f9" : i % 2 ? "#fafbfc" : "white" }}>
+                      <td style={{ padding: "10px 16px", color: "#94a3b8", fontFamily: "ui-monospace, monospace" }}>{r.row_index}</td>
+                      <td style={{ padding: "10px 16px", color: "#374151", fontFamily: "ui-monospace, monospace", fontSize: 12 }}>{r.group_id ?? "—"}</td>
+                      <td style={{ padding: "10px 16px", color: "#1a3560", fontFamily: "ui-monospace, monospace", fontWeight: 600 }}>
+                        {r.resistance != null ? r.resistance.toFixed(4) : "—"}
+                      </td>
+                      <td style={{ padding: "10px 16px", fontFamily: "ui-monospace, monospace", fontWeight: 600, color: r.nc != null ? (r.nc >= 0 ? "#059669" : "#dc2626") : "#8898aa" }}>
+                        {r.nc != null ? `${r.nc >= 0 ? "+" : ""}${r.nc.toFixed(4)}` : "—"}
                       </td>
                       <td style={{ padding: "10px 16px" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <div style={{ width: 60, height: 6, background: "#f0f4f8", borderRadius: 99, overflow: "hidden" }}>
-                            <div style={{ height: "100%", width: `${pct}%`, background: barColor, borderRadius: 99 }} />
+                        {pct != null ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <div style={{ width: 56, height: 6, background: "#f0f4f8", borderRadius: 99, overflow: "hidden" }}>
+                              <div style={{ height: "100%", width: `${pct}%`, background: barColor, borderRadius: 99 }} />
+                            </div>
+                            <span style={{ fontWeight: 600, color: "#374151", fontFamily: "ui-monospace, monospace" }}>{pct}%</span>
                           </div>
-                          <span style={{ fontWeight: 600, color: "#374151", fontFamily: "ui-monospace, monospace" }}>{pct}%</span>
-                        </div>
+                        ) : "—"}
                       </td>
                       <td style={{ padding: "10px 16px", color: "#64748b", fontFamily: "ui-monospace, monospace", fontSize: 12 }}>
-                        [{r.confidence.low.toFixed(1)}, {r.confidence.high.toFixed(1)}]
+                        {r.confidence?.low != null && r.confidence?.high != null
+                          ? `[${r.confidence.low.toFixed(2)}, ${r.confidence.high.toFixed(2)}]`
+                          : "—"}
+                      </td>
+                      <td style={{ padding: "10px 16px", color: "#64748b", fontFamily: "ui-monospace, monospace", fontSize: 12 }}>
+                        {r.predicted_drift_pct != null ? `${r.predicted_drift_pct >= 0 ? "+" : ""}${r.predicted_drift_pct.toFixed(4)}%` : "—"}
+                      </td>
+                      <td style={{ padding: "10px 16px" }}>
+                        {r.error ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#dc2626", fontSize: 12 }}>
+                            <AlertCircle style={{ width: 12, height: 12 }} />
+                            {r.error.slice(0, 40)}
+                          </div>
+                        ) : r.warnings?.length ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, color: "#d97706", fontSize: 12 }}>
+                            <AlertTriangle style={{ width: 12, height: 12 }} />
+                            {r.warnings.length} warning{r.warnings.length > 1 ? "s" : ""}
+                          </div>
+                        ) : (
+                          <Badge variant="success">OK</Badge>
+                        )}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
-            {results.length > 100 && (
+            {results.length > 200 && (
               <div style={{ padding: "12px 16px", background: "#f8fafc", borderTop: "1px solid #e2e8f0", fontSize: 13, color: "#64748b" }}>
-                Showing first 100 of {results.length} rows · Download the CSV for all results
+                Showing first 200 of {results.length} rows · Download CSV for all results
               </div>
             )}
           </div>
