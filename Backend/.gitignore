@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+artifacts/*
+!artifacts/.gitkeep
+.pytest_cache/
+*.egg-info/
+venv/
